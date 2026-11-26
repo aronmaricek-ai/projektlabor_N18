@@ -224,10 +224,3 @@ HIBAELHÁRÍTÁS
   nyugodtan törölheted (több GB lehet).
 - Ugyanazt a projektet újrafuttatva a Meshroom a már kész lépéseket
   nem számolja újra (gyorsabb).
-
-
-FÁJLOK
-------
-videobol_3d (5).py   A program
-readme.txt           Ez a leírás
-requirements.txt     Szükséges Python csomagok listája
