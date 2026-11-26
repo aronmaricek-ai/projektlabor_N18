@@ -1,0 +1,31 @@
+# Byte-compiled / cache / környezeti fájlok
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+env/
+.env
+
+# Futás közben keletkező kimeneti és ideiglenes fájlok
+frames/
+meshroom_temp/
+MeshroomCache/
+hatter_elonezet.jpg
+projekt.mg
+*.obj
+*.mtl
+*.png
+*.jpg
+*.jpeg
+*.mp4
+*.mov
+*.avi
+*.mkv
+
+# IDE / OS fájlok
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
