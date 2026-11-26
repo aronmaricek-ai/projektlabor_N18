@@ -1,0 +1,956 @@
+"""
+Videó(k) -> 3D modell (.obj) fotogrammetriával (Meshroom 2023.3.0)
+
+Indításkor a program:
+  1. ellenőrzi a szükséges Python csomagokat (opencv-python, piexif),
+     és IGEN/NEM ablakban rákérdez, hogy telepítse-e a hiányzókat,
+  2. ellenőrzi a Meshroom 2023.3.0-t, és IGEN/NEM ablakban rákérdez,
+     hogy letöltse-e (kb. 1,5 GB) és kicsomagolja-e,
+  3. minőségi szintet kérdez, ami a képkinyerést ÉS a Meshroom
+     beállításait is megadja (a legjobb minőséghez),
+  4. igény szerint automatikusan kivágja a tárgyat a képkockákból, és a
+     hátteret (a szobát) semleges szürkére cseréli, így a Meshroom csak a
+     tárgyat rekonstruálja. A kivágásról előnézetet is mutat.
+
+Alapértelmezett beállítások: iPhone 13 mini (fő kamera, 4K videó),
+de környezeti változókkal (pl. MESHROOM_DIR, OUTPUT_BASE_DIR, IPHONE_LENS)
+könnyen felülírhatók.
+"""
+
+import importlib
+import importlib.util
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.request
+import zipfile
+
+try:
+    import tkinter as tk
+    from tkinter import filedialog, messagebox
+
+    HAS_TK = True
+except ImportError:
+    HAS_TK = False
+
+
+# ----------------------------------------------------------------------
+# BEÁLLÍTÁSOK (környezeti változóval is felülírhatók)
+# ----------------------------------------------------------------------
+MESHROOM_VERSION = "2023.3.0"
+MESHROOM_DIR = os.environ.get("MESHROOM_DIR", r"C:\Meshroom-2023.3.0")
+MESHROOM_BATCH_PATH = os.path.join(MESHROOM_DIR, "meshroom_batch.exe")
+MESHROOM_URL = (
+    "https://github.com/alicevision/Meshroom/releases/download/"
+    "v2023.3.0/Meshroom-2023.3.0-win64.zip"
+)
+OUTPUT_BASE_DIR = os.environ.get(
+    "OUTPUT_BASE_DIR", os.path.join(os.path.expanduser("~"), "3D_Projekt")
+)
+
+# Kamera gyújtótávolság beállítások (35 mm-es egyenértékben, 16:9 videóhoz igazítva)
+IPHONE_LENSES = {"fő": 27.0, "ultraszéles": 13.5}
+IPHONE_LENS = os.environ.get("IPHONE_LENS", "fő")
+if IPHONE_LENS not in IPHONE_LENSES:
+    IPHONE_LENS = "fő"
+FOCAL_LENGTH_MM = IPHONE_LENSES[IPHONE_LENS]
+
+# Kiindulási EXIF adatok (a Meshroom az SfM lépésben finomítja a gyújtótávolságot)
+EXIF_MAKE = os.environ.get("EXIF_MAKE", "Canon").encode("utf-8")
+EXIF_MODEL = os.environ.get("EXIF_MODEL", "Canon EOS 5D Mark III").encode("utf-8")
+
+# Szükséges Python csomagok: {importált modul neve: pip csomag neve}
+REQUIRED_PACKAGES = {"cv2": "opencv-python", "piexif": "piexif"}
+
+COMMON_OVERRIDES = [
+    "ImageMatching:method=SequentialAndVocabularyTree",
+    "MeshFiltering:keepLargestMeshOnly=True",
+    "Texturing:fillHoles=True",
+    "Texturing:useUDIM=False",
+    "Texturing:colorMappingFileType=png",
+]
+
+QUALITY_PRESETS = {
+    "gyors": {
+        "label": "Gyors – teszthez (kb. 10-30 perc, kb. 4 GB VRAM)",
+        "frames_per_sec": 1,
+        "max_side": 1280,
+        "overrides": [
+            "FeatureExtraction:describerPreset=normal",
+            "FeatureExtraction:describerQuality=normal",
+            "DepthMap:downscale=4",
+            "Meshing:maxPoints=1000000",
+            "Texturing:textureSide=2048",
+            "Texturing:downscale=2",
+        ],
+    },
+    "normál": {
+        "label": "Normál – jó egyensúly (kb. 30-90 perc, kb. 6 GB VRAM)",
+        "frames_per_sec": 2,
+        "max_side": 2048,
+        "overrides": [
+            "FeatureExtraction:describerPreset=normal",
+            "FeatureExtraction:describerQuality=high",
+            "DepthMap:downscale=2",
+            "Meshing:maxPoints=3000000",
+            "Texturing:textureSide=4096",
+            "Texturing:downscale=1",
+        ],
+    },
+    "magas": {
+        "label": "Magas – ajánlott (1-3 óra, kb. 8 GB VRAM)",
+        "frames_per_sec": 2,
+        "max_side": 3000,
+        "overrides": [
+            "FeatureExtraction:describerPreset=high",
+            "FeatureExtraction:describerQuality=high",
+            "DepthMap:downscale=2",
+            "Meshing:maxPoints=5000000",
+            "Texturing:textureSide=8192",
+            "Texturing:downscale=1",
+        ],
+    },
+    "maximum": {
+        "label": "Maximum – nagyon lassú (órák, 12+ GB VRAM kell!)",
+        "frames_per_sec": 3,
+        "max_side": 0,
+        "overrides": [
+            "FeatureExtraction:describerPreset=ultra",
+            "FeatureExtraction:describerQuality=ultra",
+            "DepthMap:downscale=1",
+            "Meshing:maxPoints=10000000",
+            "Texturing:textureSide=8192",
+            "Texturing:downscale=1",
+        ],
+    },
+}
+DEFAULT_QUALITY = "gyors"
+
+
+# ----------------------------------------------------------------------
+# SEGÉDFÜGGVÉNYEK: IGEN/NEM ablak
+# ----------------------------------------------------------------------
+def ask_yes_no(title, text):
+    if HAS_TK:
+        try:
+            root = tk.Tk()
+            root.withdraw()
+            root.attributes("-topmost", True)
+            answer = messagebox.askyesno(title, text, parent=root)
+            root.destroy()
+            return bool(answer)
+        except tk.TclError:
+            pass
+    while True:
+        answer = input(f"\n{title}\n{text}\n[i/n]: ").strip().lower()
+        if answer in ("i", "igen", "y", "yes"):
+            return True
+        if answer in ("n", "nem", "no"):
+            return False
+
+
+def show_info(title, text):
+    print(f"\n{title}: {text}")
+    if HAS_TK:
+        try:
+            root = tk.Tk()
+            root.withdraw()
+            root.attributes("-topmost", True)
+            messagebox.showinfo(title, text, parent=root)
+            root.destroy()
+        except tk.TclError:
+            pass
+
+
+# ----------------------------------------------------------------------
+# 1) PYTHON CSOMAGOK ELLENŐRZÉSE / TELEPÍTÉSE
+# ----------------------------------------------------------------------
+def ensure_dependencies():
+    missing = {
+        module: pip_name
+        for module, pip_name in REQUIRED_PACKAGES.items()
+        if importlib.util.find_spec(module) is None
+    }
+    if not missing:
+        return True
+
+    names = ", ".join(missing.values())
+    if not ask_yes_no(
+        "Hiányzó Python csomagok",
+        f"A program futtatásához az alábbi csomagok szükségesek, de nincsenek telepítve:\n\n"
+        f"    {names}\n\nLetöltsem és telepítsem őket most (pip)?",
+    ):
+        print("A csomagok nélkül a program nem tud futni. Kilépés.")
+        return False
+
+    try:
+        subprocess.check_call(
+            [sys.executable, "-m", "pip", "install", "--upgrade", *missing.values()]
+        )
+    except (subprocess.CalledProcessError, OSError) as e:
+        show_info(
+            "Telepítési hiba",
+            f"A csomagok telepítése nem sikerült:\n{e}\n\n"
+            f"Próbáld kézzel:  pip install {names}",
+        )
+        return False
+
+    importlib.invalidate_caches()
+    still_missing = [m for m in missing if importlib.util.find_spec(m) is None]
+    if still_missing:
+        show_info(
+            "Telepítési hiba",
+            "Ezek még mindig hiányoznak: " + ", ".join(still_missing),
+        )
+        return False
+    print("A csomagok sikeresen telepítve.")
+    return True
+
+
+if not ensure_dependencies():
+    sys.exit(1)
+
+import cv2  # noqa: E402
+import piexif  # noqa: E402
+import numpy as np  # noqa: E402
+
+
+# ----------------------------------------------------------------------
+# 2) MESHROOM ELLENŐRZÉSE / LETÖLTÉSE
+# ----------------------------------------------------------------------
+def _download_with_progress(url, dest):
+    last = {"pct": -1}
+
+    def hook(block_num, block_size, total_size):
+        if total_size <= 0:
+            return
+        pct = min(100, int(block_num * block_size * 100 / total_size))
+        if pct != last["pct"] and pct % 2 == 0:
+            last["pct"] = pct
+            done_mb = min(total_size, block_num * block_size) / 1_048_576
+            print(
+                f"\r  Letöltés: {pct:3d}%  ({done_mb:,.0f} / {total_size / 1_048_576:,.0f} MB)",
+                end="",
+                flush=True,
+            )
+
+    urllib.request.urlretrieve(url, dest, hook)
+    print()
+
+
+def ensure_meshroom():
+    global MESHROOM_BATCH_PATH, MESHROOM_DIR
+
+    target_parent = os.path.dirname(MESHROOM_DIR.rstrip("\\/")) or "C:\\"
+    download_info = (
+        f"Letöltsem és kicsomagoljam ide: {target_parent} ?\n"
+        f"(Letöltés kb. 1,5 GB, kicsomagolva kb. 4-5 GB. Ez eltarthat egy ideig.)"
+    )
+
+    if os.path.exists(MESHROOM_BATCH_PATH):
+        if not ask_yes_no(
+            f"Meshroom {MESHROOM_VERSION} letöltése",
+            f"A Meshroom {MESHROOM_VERSION} már telepítve van itt:\n    {MESHROOM_BATCH_PATH}\n\n"
+            f"Letöltsem újra, és felülírjam?\n\n{download_info}\n\n"
+            "NEM = a meglévő Meshroomot használom (ajánlott).",
+        ):
+            return True
+    else:
+        if not ask_yes_no(
+            f"Meshroom {MESHROOM_VERSION} hiányzik",
+            f"A Meshroom {MESHROOM_VERSION} nem található itt:\n    {MESHROOM_BATCH_PATH}\n\n"
+            f"{download_info}",
+        ):
+            print("Meshroom nélkül a program nem tud futni. Kilépés.")
+            return False
+
+    try:
+        free_gb = shutil.disk_usage(target_parent).free / 1024**3
+        if free_gb < 8:
+            if not ask_yes_no(
+                "Kevés szabad hely",
+                f"Csak {free_gb:.1f} GB szabad hely van ezen a meghajtón "
+                f"(ajánlott: legalább 8 GB). Folytassam így is?",
+            ):
+                return False
+    except OSError:
+        pass
+
+    zip_path = os.path.join(tempfile.gettempdir(), f"Meshroom-{MESHROOM_VERSION}-win64.zip")
+    try:
+        print(f"\nMeshroom letöltése:\n  {MESHROOM_URL}")
+        _download_with_progress(MESHROOM_URL, zip_path)
+
+        print("Kicsomagolás (ez pár percig tarthat)...")
+        os.makedirs(target_parent, exist_ok=True)
+        with zipfile.ZipFile(zip_path) as zf:
+            zf.extractall(target_parent)
+    except PermissionError:
+        show_info(
+            "Nincs jogosultság",
+            f"Nem tudok írni ide: {target_parent}\n"
+            "Indítsd a programot rendszergazdaként, vagy állítsd be a MESHROOM_DIR "
+            "környezeti változót egy olyan mappára, ahová van írási jogod.",
+        )
+        return False
+    except Exception as e:
+        show_info("Letöltési hiba", f"A Meshroom letöltése/kicsomagolása nem sikerült:\n{e}")
+        return False
+    finally:
+        if os.path.exists(zip_path):
+            try:
+                os.remove(zip_path)
+            except OSError:
+                pass
+
+    if not os.path.exists(MESHROOM_BATCH_PATH):
+        for root, _dirs, files in os.walk(target_parent):
+            if "meshroom_batch.exe" in files and "meshroom" in root.lower():
+                MESHROOM_BATCH_PATH = os.path.join(root, "meshroom_batch.exe")
+                MESHROOM_DIR = root
+                break
+
+    if os.path.exists(MESHROOM_BATCH_PATH):
+        print(f"Meshroom sikeresen telepítve: {MESHROOM_BATCH_PATH}")
+        return True
+
+    show_info("Hiba", "A kicsomagolás után sem találom a meshroom_batch.exe fájlt.")
+    return False
+
+
+def check_gpu():
+    if shutil.which("nvidia-smi"):
+        return True
+    return ask_yes_no(
+        "Nem találok NVIDIA videókártyát",
+        "A Meshroom 2023.3.0 mélységtérkép-számítása (DepthMap) NVIDIA CUDA-s "
+        "videókártya nélkül hibával leáll.\n\nBiztosan folytassam?",
+    )
+
+
+# ----------------------------------------------------------------------
+# 3) MINŐSÉGI SZINT VÁLASZTÁSA
+# ----------------------------------------------------------------------
+def choose_quality():
+    if HAS_TK:
+        try:
+            root = tk.Tk()
+            root.title("Minőségi szint")
+            root.attributes("-topmost", True)
+            tk.Label(
+                root,
+                text="Válaszd ki a minőségi szintet:\n(Minél magasabb, annál szebb, de lassabb)",
+                justify="left",
+            ).pack(padx=15, pady=(15, 5), anchor="w")
+
+            var = tk.StringVar(value=DEFAULT_QUALITY)
+            for key, preset in QUALITY_PRESETS.items():
+                tk.Radiobutton(
+                    root, text=preset["label"], variable=var, value=key, anchor="w"
+                ).pack(fill="x", padx=20, pady=2)
+
+            result = {"value": DEFAULT_QUALITY}
+
+            def accept():
+                result["value"] = var.get()
+                root.destroy()
+
+            tk.Button(root, text="Tovább", width=15, command=accept).pack(pady=15)
+            root.protocol("WM_DELETE_WINDOW", accept)
+            root.mainloop()
+            return result["value"]
+        except tk.TclError:
+            pass
+
+    print("\nMinőségi szintek:")
+    keys = list(QUALITY_PRESETS)
+    for i, key in enumerate(keys, 1):
+        print(f"  {i}) {QUALITY_PRESETS[key]['label']}")
+    choice = input(f"Választás [1-{len(keys)}, alap: {DEFAULT_QUALITY}]: ").strip()
+    if choice.isdigit() and 1 <= int(choice) <= len(keys):
+        return keys[int(choice) - 1]
+    return DEFAULT_QUALITY
+
+
+# ----------------------------------------------------------------------
+# HÁTTÉR ELTÁVOLÍTÁSA (a tárgy kivágása)
+# ----------------------------------------------------------------------
+BACKGROUND_GRAY = 127
+MASK_WORK_SIZE = 768
+
+
+def make_ai_masker():
+    from rembg import new_session, remove
+
+    big_model = os.path.join(os.path.expanduser("~"), ".u2net", "u2net.onnx")
+    if os.path.exists(big_model) and os.path.getsize(big_model) > 170 * 1024 * 1024:
+        model_name = "u2net"
+    else:
+        model_name = "u2netp"
+    print(f"Háttéreltávolító modell: {model_name}")
+    session = new_session(model_name)
+
+    def masker(small_bgr):
+        rgb = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2RGB)
+        out = remove(rgb, session=session, only_mask=True, post_process_mask=True)
+        m = np.array(out)
+        if m.ndim == 3:
+            m = m[..., 0]
+        return (m > 127).astype(np.uint8)
+
+    return masker
+
+
+def grabcut_masker(small_bgr):
+    h, w = small_bgr.shape[:2]
+    mask = np.full((h, w), cv2.GC_PR_BGD, np.uint8)
+    cv2.ellipse(mask, (w // 2, h // 2), (int(w * 0.38), int(h * 0.42)), 0, 0, 360,
+                cv2.GC_PR_FGD, -1)
+    cv2.ellipse(mask, (w // 2, h // 2), (int(w * 0.14), int(h * 0.16)), 0, 0, 360,
+                cv2.GC_FGD, -1)
+    b = max(2, int(min(h, w) * 0.04))
+    mask[:b, :] = mask[-b:, :] = cv2.GC_BGD
+    mask[:, :b] = mask[:, -b:] = cv2.GC_BGD
+
+    bgd = np.zeros((1, 65), np.float64)
+    fgd = np.zeros((1, 65), np.float64)
+    cv2.grabCut(small_bgr, mask, None, bgd, fgd, 5, cv2.GC_INIT_WITH_MASK)
+    return np.where((mask == cv2.GC_FGD) | (mask == cv2.GC_PR_FGD), 1, 0).astype(np.uint8)
+
+
+def clean_mask(mask):
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    if n <= 1:
+        return None
+    keep = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    m = (labels == keep).astype(np.uint8)
+    contours, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    filled = np.zeros_like(m)
+    cv2.drawContours(filled, contours, -1, 1, -1)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    return cv2.morphologyEx(filled, cv2.MORPH_CLOSE, kernel)
+
+
+def apply_background_removal(frame, masker):
+    h, w = frame.shape[:2]
+    scale = min(1.0, MASK_WORK_SIZE / max(h, w))
+    small = (
+        cv2.resize(frame, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
+        if scale < 1.0
+        else frame
+    )
+
+    m = clean_mask(masker(small))
+    if m is None:
+        return None
+    coverage = float(m.mean())
+    if coverage < 0.02 or coverage > 0.92:
+        return None
+
+    full = cv2.resize(m * 255, (w, h), interpolation=cv2.INTER_LINEAR)
+    full = (full > 127).astype(np.uint8)
+    k = max(3, int(max(h, w) * 0.002)) | 1
+    full = cv2.erode(full, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+
+    out = frame.copy()
+    out[full == 0] = BACKGROUND_GRAY
+    return out
+
+
+def prepare_masker():
+    if importlib.util.find_spec("rembg") is None:
+        if ask_yes_no(
+            "Pontosabb (AI) háttéreltávolítás",
+            "A legjobb kivágáshoz telepíthetem a 'rembg' csomagot "
+            "(pip, több száz MB a függőségekkel, első használatkor még egy "
+            "kb. 176 MB-os modellt is letölt).\n\n"
+            "IGEN = pontosabb AI kivágás\n"
+            "NEM = a beépített, kevésbé pontos GrabCut módszer (nem kell hozzá letöltés)",
+        ):
+            try:
+                subprocess.check_call(
+                    [sys.executable, "-m", "pip", "install", "--upgrade", "rembg[cpu]"]
+                )
+                importlib.invalidate_caches()
+            except (subprocess.CalledProcessError, OSError) as e:
+                print(f"A rembg telepítése nem sikerült ({e}), GrabCut módszert használok.")
+
+    if importlib.util.find_spec("rembg") is not None:
+        try:
+            print("\nAI háttéreltávolító betöltése (első alkalommal modellt tölt le)...")
+            return make_ai_masker(), "AI (rembg / U2-Net)"
+        except Exception as e:
+            print(f"Az AI modell nem tölthető be ({e}), GrabCut módszert használok.")
+
+    return grabcut_masker, "GrabCut (OpenCV)"
+
+
+def show_mask_preview(frames_dir, project_dir):
+    files = sorted(
+        f for f in os.listdir(frames_dir)
+        if f.lower().startswith("frame_") and f.lower().endswith(".jpg")
+    )
+    if not files:
+        return True
+
+    picks = sorted({0, len(files) // 3, 2 * len(files) // 3, len(files) - 1})
+    tiles = []
+    for i in picks:
+        img = cv2.imread(os.path.join(frames_dir, files[i]))
+        if img is None:
+            continue
+        h, w = img.shape[:2]
+        tiles.append(cv2.resize(img, (max(1, int(w * 360 / h)), 360), interpolation=cv2.INTER_AREA))
+    if not tiles:
+        return True
+
+    preview_path = os.path.join(project_dir, "hatter_elonezet.jpg")
+    cv2.imwrite(preview_path, np.hstack(tiles))
+    print(f"\nElőnézeti kép a kivágásról: {preview_path}")
+    try:
+        os.startfile(preview_path)
+    except Exception:
+        pass
+
+    return ask_yes_no(
+        "Jól sikerült a háttér eltávolítása?",
+        "Megnyitottam egy előnézeti képet néhány feldolgozott képkockával.\n\n"
+        "A tárgynak teljesen meg kell maradnia, a háttérnek pedig szürkének kell lennie.\n\n"
+        "Folytassam a 3D rekonstrukciót ezekkel a képekkel?",
+    )
+
+
+# ----------------------------------------------------------------------
+# FÁJLVÁLASZTÓK
+# ----------------------------------------------------------------------
+def select_multiple_video_files():
+    root = tk.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)
+    print("Kérlek, válaszd ki a videókat a felugró ablakban (akár többet is kijelölhetsz)...")
+    file_paths = filedialog.askopenfilenames(
+        title="Válassz ki egy vagy több videót a 3D konverzióhoz",
+        filetypes=[
+            ("Videó fájlok", "*.mp4 *.mov *.avi *.mkv *.webm"),
+            ("Minden fájl", "*.*"),
+        ],
+    )
+    root.destroy()
+    return list(file_paths)
+
+
+def ask_user_where_to_save():
+    root = tk.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)
+    print("\nKérlek, válaszd ki a felugró ablakban, hova mentsük a kész modellt...")
+    target_dir = filedialog.askdirectory(title="Válaszd ki a célmappát a kész 3D modellhez")
+    root.destroy()
+    return target_dir
+
+
+# ----------------------------------------------------------------------
+# KÉPKOCKÁK KINYERÉSE
+# ----------------------------------------------------------------------
+def add_exif_data(image_path):
+    try:
+        exif_dict = {"0th": {}, "Exif": {}, "GPS": {}, "1st": {}, "thumbnail": None}
+        exif_dict["0th"][piexif.ImageIFD.Make] = EXIF_MAKE
+        exif_dict["0th"][piexif.ImageIFD.Model] = EXIF_MODEL
+        exif_dict["Exif"][piexif.ExifIFD.FocalLength] = (int(FOCAL_LENGTH_MM * 100), 100)
+        exif_dict["Exif"][piexif.ExifIFD.FocalLengthIn35mmFilm] = int(FOCAL_LENGTH_MM)
+        piexif.insert(piexif.dump(exif_dict), image_path)
+    except Exception:
+        pass
+
+
+def sharpness(frame):
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    return cv2.Laplacian(gray, cv2.CV_64F).var()
+
+
+def resize_if_needed(frame, max_side):
+    if not max_side:
+        return frame
+    h, w = frame.shape[:2]
+    longest = max(h, w)
+    if longest <= max_side:
+        return frame
+    scale = max_side / longest
+    return cv2.resize(frame, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
+
+
+def extract_frames_from_videos(
+    video_paths, frames_output_dir, frames_per_sec, max_side, masker=None
+):
+    os.makedirs(frames_output_dir, exist_ok=True)
+
+    for old in os.listdir(frames_output_dir):
+        if old.lower().startswith("frame_") and old.lower().endswith(".jpg"):
+            os.remove(os.path.join(frames_output_dir, old))
+
+    total_saved_count = 0
+    skipped_count = 0
+
+    for video_path in video_paths:
+        if not os.path.exists(video_path):
+            print(f"Hiba: A videó nem található: {video_path}")
+            continue
+
+        cap = cv2.VideoCapture(video_path)
+        if not cap.isOpened():
+            print(f"Hiba: Az OpenCV nem tudta megnyitni a videót: {video_path}")
+            continue
+
+        fps = cap.get(cv2.CAP_PROP_FPS) or 30
+        window = max(1, round(fps / frames_per_sec))
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        print(
+            f"\nFeldolgozás alatt: {os.path.basename(video_path)} "
+            f"(képkockák: {total_frames}, {fps:.1f} fps, "
+            f"minden {window}. képkocka-ablakból a legélesebbet mentjük)"
+        )
+
+        best_score, best_frame, in_window = -1.0, None, 0
+
+        def flush():
+            nonlocal best_score, best_frame, in_window, total_saved_count, skipped_count
+            if best_frame is not None:
+                to_save = best_frame
+                if masker is not None:
+                    to_save = apply_background_removal(best_frame, masker)
+                if to_save is None:
+                    skipped_count += 1
+                else:
+                    frame_path = os.path.join(
+                        frames_output_dir, f"frame_{total_saved_count:04d}.jpg"
+                    )
+                    cv2.imwrite(
+                        frame_path,
+                        resize_if_needed(to_save, max_side),
+                        [cv2.IMWRITE_JPEG_QUALITY, 95],
+                    )
+                    add_exif_data(frame_path)
+                    total_saved_count += 1
+            best_score, best_frame, in_window = -1.0, None, 0
+
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                break
+            score = sharpness(frame)
+            if score > best_score:
+                best_score, best_frame = score, frame
+            in_window += 1
+            if in_window >= window:
+                flush()
+
+        flush()
+        cap.release()
+
+    print(f"\nÖsszesen sikeresen kinyerve {total_saved_count} db képkocka az összes videóból.")
+    if masker is not None and skipped_count:
+        print(
+            f"ℹ️ {skipped_count} képkockát kihagytam, mert nem találtam rajtuk a tárgyat "
+            "(nem volt középen, vagy kitöltötte az egész képet)."
+        )
+    if total_saved_count and total_saved_count < 40:
+        print(
+            "⚠️ Kevés képkocka van (40 alatt). Ha a rekonstrukció hibázik, használj hosszabb "
+            "videót, vagy magasabb minőségi szintet (több képkocka / másodperc)."
+        )
+    return total_saved_count > 0
+
+
+# ----------------------------------------------------------------------
+# EREDMÉNY EXPORTÁLÁSA
+# ----------------------------------------------------------------------
+def export_result_to_chosen_folder(project_root, target_dir):
+    os.makedirs(target_dir, exist_ok=True)
+
+    search_roots = [project_root, os.path.join(tempfile.gettempdir(), "MeshroomCache")]
+    candidates = []
+    for base in search_roots:
+        if not os.path.isdir(base):
+            continue
+        for root, _dirs, files in os.walk(base):
+            for file in files:
+                if file.lower() in ("texturedmesh.obj", "model.obj"):
+                    path = os.path.join(root, file)
+                    candidates.append((os.path.getmtime(path), root))
+
+    found = False
+    if candidates:
+        candidates.sort(reverse=True)
+        best_dir = candidates[0][1]
+        print(f"Kész modell megtalálva itt: {best_dir}")
+        print(f"Fájlok másolása ide: {target_dir} ...")
+        for sub_file in os.listdir(best_dir):
+            src_sub = os.path.join(best_dir, sub_file)
+            if os.path.isfile(src_sub):
+                shutil.copy(src_sub, os.path.join(target_dir, sub_file))
+        found = True
+
+    if found:
+        print("\n" + "=" * 50)
+        print("  SIKER! A 3D MODELL SIKERESEN MENTVE! ")
+        print("=" * 50)
+        print(f" Célmappa:\n    {target_dir}")
+        print(" Nyisd meg a Blendert, és importáld be innen a .obj fájlt!")
+        print("=" * 50)
+        return True
+
+    print(
+        "\n❌ Nem találtam kész 3D modellt a cache-ben. "
+        "(Lehet, hogy a Meshroom hiba miatt leállt)."
+    )
+    return False
+
+
+# ----------------------------------------------------------------------
+# MESHROOM FUTTATÁS
+# ----------------------------------------------------------------------
+def meshroom_supports_param_overrides():
+    try:
+        out = subprocess.run(
+            [MESHROOM_BATCH_PATH, "--help"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            timeout=180,
+        )
+        return "paramOverrides" in (out.stdout + out.stderr)
+    except Exception:
+        return False
+
+
+def run_meshroom(cmd_args):
+    clean_env = os.environ.copy()
+    for key in list(clean_env.keys()):
+        if "PYTHON" in key.upper() or "VENV" in key.upper():
+            clean_env.pop(key, None)
+
+    process = subprocess.Popen(
+        cmd_args,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        universal_newlines=True,
+        encoding="utf-8",
+        errors="ignore",
+        env=clean_env,
+        shell=False,
+    )
+    output_lines = []
+    for line in process.stdout:
+        print(line, end="")
+        output_lines.append(line)
+    process.wait()
+    return process.returncode, "".join(output_lines)
+
+
+def run_meshroom_with_override_fallback(base_cmd, overrides):
+    current = list(overrides)
+    while True:
+        cmd = base_cmd + (["--paramOverrides", *current] if current else [])
+        code, text = run_meshroom(cmd)
+
+        if code != 0 and current:
+            m = re.search(r"KeyError: '([^']+)'", text)
+            if m:
+                bad = m.group(1)
+                remaining = [
+                    o for o in current
+                    if not o.split(":", 1)[-1].startswith(bad + "=")
+                ]
+                if len(remaining) < len(current):
+                    print(
+                        f"\n⚠️ A '{bad}' paraméter ebben a Meshroom verzióban nem létezik, "
+                        "kihagyom, és újraindítom a többi beállítással.\n"
+                    )
+                    current = remaining
+                    continue
+        return code, current
+
+
+def open_results(project_root, target_dir):
+    project_file = os.path.join(project_root, "projekt.mg")
+    meshroom_gui = os.path.join(MESHROOM_DIR, "Meshroom.exe")
+
+    if os.path.exists(project_file) and os.path.exists(meshroom_gui):
+        if ask_yes_no(
+            "Megnyitás",
+            "Megnyissam a kész projektet a Meshroom ablakában?\n\n"
+            "(A Texturing lépésre duplán kattintva a 3D nézetben látod a modellt.)\n\n"
+            "NEM = a kész .obj megnyitása a Windows alapértelmezett 3D programjában.",
+        ):
+            try:
+                subprocess.Popen([meshroom_gui, project_file])
+                return
+            except Exception as e:
+                print(f"A Meshroom ablak nem indítható ({e}).")
+
+    obj_path = os.path.join(target_dir, "texturedMesh.obj")
+    if os.path.exists(obj_path):
+        try:
+            os.startfile(obj_path)
+        except Exception as e:
+            print(f"Az .obj nem nyitható meg automatikusan ({e}). Nyisd meg kézzel: {obj_path}")
+
+
+def generate_3d_with_meshroom(frames_dir, output_temp_dir, project_root, target_dir, overrides):
+    os.makedirs(output_temp_dir, exist_ok=True)
+
+    images = [
+        f for f in os.listdir(frames_dir) if f.lower().endswith((".jpg", ".jpeg", ".png"))
+    ]
+    if not images:
+        print(f"\nHiba: A '{frames_dir}' mappa üres!")
+        return False
+
+    print(
+        f"\n--- 3D Rekonstrukció indítása (Meshroom {MESHROOM_VERSION}) --- "
+        f"Összes kép száma: {len(images)}"
+    )
+
+    base_cmd = [
+        MESHROOM_BATCH_PATH,
+        "--input",
+        frames_dir,
+        "--output",
+        output_temp_dir,
+        "--toNode",
+        "Texturing",
+        "--cache",
+        os.path.join(project_root, "MeshroomCache"),
+        "--save",
+        os.path.join(project_root, "projekt.mg"),
+    ]
+
+    use_overrides = bool(overrides) and meshroom_supports_param_overrides()
+    if overrides and not use_overrides:
+        print("⚠️ Ez a Meshroom verzió nem támogatja a --paramOverrides kapcsolót, "
+              "alap beállításokkal futok.")
+
+    try:
+        if use_overrides:
+            print("Kért Meshroom beállítások:")
+            for item in overrides:
+                print(f"   {item}")
+
+        code, used = run_meshroom_with_override_fallback(
+            base_cmd, overrides if use_overrides else []
+        )
+
+        if code != 0 and used:
+            print(f"\n⚠️ A Meshroom hibakóddal állt le ({code}).")
+            if ask_yes_no(
+                "Meshroom hiba",
+                "A Meshroom hibával leállt a minőségi beállításokkal "
+                "(lehet, hogy kevés a videómemória).\n\n"
+                "Újrapróbáljam az ALAPÉRTELMEZETT beállításokkal? "
+                "(A már kész lépéseket nem számolja újra.)",
+            ):
+                code, _ = run_meshroom(base_cmd)
+
+        print(f"\n[INFO] A Meshroom folyamat leállt. Kilépési kód (Return Code): {code}")
+        print("-" * 60)
+
+        if code != 0:
+            print(
+                "⚠️ FIGYELEM: A Meshroom hibakóddal tért vissza, ezért nincs cache "
+                "vagy nem fejezte be a munkát!"
+            )
+
+        ok = export_result_to_chosen_folder(project_root, target_dir)
+        if ok:
+            open_results(project_root, target_dir)
+        return ok
+
+    except Exception as e:
+        print(f"\nVégzetes hiba történt a futtatáskor: {e}")
+        return False
+
+
+# ----------------------------------------------------------------------
+# FŐPROGRAM
+# ----------------------------------------------------------------------
+def main():
+    print("=== Szuperstabil Többvideós -> 3D (.obj) Készítő ===")
+
+    if not HAS_TK:
+        print("Hiba: a tkinter nem érhető el ebben a Python telepítésben.")
+        print("Telepítsd újra a Pythont a 'tcl/tk and IDLE' opció bejelölésével.")
+        return
+
+    if not ensure_meshroom():
+        return
+    if not check_gpu():
+        return
+
+    video_paths = select_multiple_video_files()
+    if not video_paths:
+        print("Művelet megszakítva, nem választottál ki videót.")
+        return
+
+    quality_key = choose_quality()
+    preset = QUALITY_PRESETS[quality_key]
+    print(f"\nKiválasztott minőség: {preset['label']}")
+
+    masker = None
+    if ask_yes_no(
+        "Háttér eltávolítása",
+        "Automatikusan kivágjam a tárgyat, és a hátteret (a szobát) szürkére cseréljem?\n\n"
+        "Így a Meshroom csak a tárgyat rekonstruálja, nem az egész szobát.\n"
+        "Feltétel: a tárgy végig a kép KÖZEPÉN legyen a videón.\n\n"
+        "(Ha a tárgynak kevés a mintázata, a háttér nélkül a kamerák követése "
+        "nehezebb lehet; ilyenkor válaszd a NEM-et.)",
+    ):
+        masker, method_name = prepare_masker()
+        print(f"Háttéreltávolítás módszere: {method_name}")
+
+    target_dir = ask_user_where_to_save()
+    if not target_dir:
+        print("Nem választottál ki mentési mappát! Művelet megszakítva.")
+        return
+
+    first_video_name = os.path.splitext(os.path.basename(video_paths[0]))[0]
+    project_dir = os.path.join(OUTPUT_BASE_DIR, f"{first_video_name}_multi")
+    frames_dir = os.path.join(project_dir, "frames")
+    output_temp_dir = os.path.join(project_dir, "meshroom_temp")
+
+    success = extract_frames_from_videos(
+        video_paths, frames_dir, preset["frames_per_sec"], preset["max_side"], masker
+    )
+    if not success:
+        print("A képkockák kinyerése sikertelen volt.")
+        return
+
+    if masker is not None and not show_mask_preview(frames_dir, project_dir):
+        if not ask_yes_no(
+            "Folytatás háttéreltávolítás nélkül?",
+            "Újra kinyerjem a képkockákat háttéreltávolítás NÉLKÜL, és úgy folytassam?\n"
+            "(NEM = a program kilép, így a videót átvághatod / újraforgathatod.)",
+        ):
+            return
+        success = extract_frames_from_videos(
+            video_paths, frames_dir, preset["frames_per_sec"], preset["max_side"], None
+        )
+        if not success:
+            print("A képkockák kinyerése sikertelen volt.")
+            return
+
+    generate_3d_with_meshroom(
+        frames_dir,
+        output_temp_dir,
+        project_dir,
+        target_dir,
+        COMMON_OVERRIDES + preset["overrides"],
+    )
+
+
+if __name__ == "__main__":
+    main()
